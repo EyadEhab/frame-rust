@@ -1,0 +1,64 @@
+name: VLC controls portable test
+on:
+  push:
+    branches: [build/vlc-controls-530e588]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 530e588cc82c5b9794d2c1cfc6a1c0629206b7c0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked -p frame-ui -p frame-tools
+
+      - name: Fetch pinned LGPL-2.1 libmpv-2.dll (zhongfly/mpv-winbuild)
+        shell: pwsh
+        run: |
+          $mpvTag = "2026-12-19-af46702b05"
+          $mpvAsset = "mpv-dev-lgpl-x86_64-20261219-git-af46702b05.7z"
+          $expectedArchiveSha256 = "af91fbd64da407caa519c5df7ac045e7306bba08fe71e839b154d835d08012c3"
+          $expectedDllSha256 = "cf0c240d16cb0c0761c700e9f1ba0a93f0722b77e2241b6521c1cd625665d069"
+          $url = "https://github.com/zhongfly/mpv-winbuild/releases/download/$mpvTag/$mpvAsset"
+
+          New-Item -ItemType Directory -Force -Path third_party/mpv | Out-Null
+          $archive = "third_party/mpv/$mpvAsset"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+
+          $actualArchiveSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          if ($actualArchiveSha256 -ne $expectedArchiveSha256) {
+            throw "libmpv archive SHA-256 mismatch: expected $expectedArchiveSha256, got $actualArchiveSha256"
+          }
+
+          7z e $archive "libmpv-2.dll" -o"third_party/mpv" -y
+          if (-not (Test-Path "third_party/mpv/libmpv-2.dll")) { throw "Failed to extract libmpv-2.dll" }
+
+          $actualDllSha256 = (Get-FileHash "third_party/mpv/libmpv-2.dll" -Algorithm SHA256).Hash.ToLower()
+          if ($actualDllSha256 -ne $expectedDllSha256) {
+            throw "libmpv-2.dll SHA-256 mismatch: expected $expectedDllSha256, got $actualDllSha256"
+          }
+
+      - name: Stage Windows portable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/release/frame-ui.exe dist/stage/frame-rust.exe
+          Copy-Item target/release/frame-tools.exe dist/stage/frame-tools.exe
+          Copy-Item third_party/mpv/libmpv-2.dll dist/stage/libmpv-2.dll
+          Copy-Item LICENSE dist/stage/LICENSE
+          Copy-Item THIRD_PARTY_NOTICES.txt dist/stage/THIRD_PARTY_NOTICES.txt
+
+          Get-ChildItem dist/stage -File -Recurse | Get-FileHash -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-rust-3.8.0-vlc-controls-530e588-win64
+          path: dist/stage/
+          if-no-files-found: error
+          retention-days: 7
