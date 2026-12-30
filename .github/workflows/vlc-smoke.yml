@@ -1,0 +1,84 @@
+name: VLC 3.0.23 Windows playback smoke test
+on:
+  push:
+    branches: [build/vlc-3-0-23-smoke]
+permissions: {}
+jobs:
+  playback:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Download and verify VideoLAN VLC 3.0.23
+        shell: pwsh
+        run: |
+          $url = "https://download.videolan.org/pub/videolan/vlc/3.0.23/win64/vlc-3.0.23-win64.7z"
+          curl.exe -fSL --retry 2 "$url.sha256" -o vlc.sha256
+          if ($LASTEXITCODE) { throw "No hash" }
+          curl.exe -fSL --retry 2 "$url" -o vlc.7z
+          if ($LASTEXITCODE) { throw "Download failed" }
+          $expected = ((Get-Content vlc.sha256 -Raw).Trim() -split '\s+')[0]
+          if ((Get-FileHash vlc.7z -Algorithm SHA256).Hash -ne $expected) { throw "Bad hash" }
+          7z x vlc.7z -ovlc -y | Out-Null
+          if ($LASTEXITCODE) { throw "Extraction failed" }
+      - name: Check pause, resume, next and previous with two silent WAVs
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Transport {
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern bool PostMessageW(IntPtr h, uint msg, UIntPtr w, IntPtr l);
+          }
+          '@
+          function Write-Silence([string]$name, [int]$seconds) {
+            $n = 16000 * $seconds
+            $w = [IO.BinaryWriter]::new([IO.File]::Create((Join-Path $pwd $name)))
+            try {
+              $w.Write([Text.Encoding]::ASCII.GetBytes('RIFF'))
+              $w.Write([int](36+$n))
+              $w.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+              $w.Write([int]16); $w.Write([int16]1); $w.Write([int16]1)
+              $w.Write([int]8000); $w.Write([int]16000); $w.Write([int16]2); $w.Write([int16]16)
+              $w.Write([Text.Encoding]::ASCII.GetBytes('data'))
+              $w.Write([int]$n); $w.Write([byte[]]::new($n))
+            } finally { $w.Dispose() }
+          }
+          Write-Silence Alpha.wav 12
+          Write-Silence Beta.wav 60
+          $exe = (Get-ChildItem vlc -Filter vlc.exe -Recurse | Select-Object -First 1).FullName
+          $player = Start-Process $exe -ArgumentList '--ignore-config --no-qt-privacy-ask --no-qt-updates-notif --no-one-instance --no-random --no-loop --aout=dummy --no-media-library --no-metadata-network-access -I qt Alpha.wav Beta.wav' -PassThru
+          function Check-Track([string]$name,[int]$limit) {
+            for ($i=0; $i -lt $limit*5; $i++) {
+              $player.Refresh()
+              if ($player.HasExited) { throw "VLC exited: $($player.ExitCode)" }
+              if ($player.MainWindowTitle -like "*$name*VLC*") { Write-Host "Playing window: $($player.MainWindowTitle)"; return }
+              Start-Sleep -Milliseconds 200
+            }
+            throw "Expected $name, got $($player.MainWindowTitle)"
+          }
+          function Send-Button([int]$id) {
+            $player.Refresh()
+            if ($player.HasExited -or $player.MainWindowHandle -eq 0) { throw 'No VLC window' }
+            if (![Transport]::PostMessageW($player.MainWindowHandle,0x111,[UIntPtr](0x18000000 + $id),[IntPtr]::Zero)) { throw 'Message failed' }
+            Write-Host "Sent VLC toolbar button $id"
+          }
+          try {
+            Check-Track Alpha 40
+            Start-Sleep 2
+            Send-Button 1
+            Start-Sleep 14
+            Check-Track Alpha 1
+            Write-Host 'PASS: pause held past end of track'
+            Send-Button 1
+            Check-Track Beta 16
+            Write-Host 'PASS: resumed and advanced naturally'
+            Send-Button 0
+            Check-Track Alpha 4
+            Write-Host 'PASS: previous'
+            Send-Button 2
+            Check-Track Beta 4
+            Start-Sleep 1
+            Check-Track Beta 1
+            Write-Host 'PASS: next and VLC stayed open'
+          } finally { if (!$player.HasExited) { $player.Kill() } }
